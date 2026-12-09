@@ -13,7 +13,6 @@ DEFAULT_SAVE_FOLDER = "Transcriptions"
 
 
 # ---- CACHE MODEL ----
-# Caching prevents reloading the heavy model on every UI refresh
 @st.cache_resource
 def load_vosk_model(path):
     if not os.path.exists(path):
@@ -44,19 +43,17 @@ save_folder = st.text_input(
 if not save_folder:
     save_folder = DEFAULT_SAVE_FOLDER
 
+
 # ---- AUDIO PROCESSOR (Runs in Background Thread) ----
 class SpeechRecognitionProcessor(AudioProcessorBase):
 
     def __init__(self):
-        self.text_queue = (
-            queue.Queue()
-        )  # Thread-safe mailbox for transcribed text
+        self.text_queue = queue.Queue()
         self.rec = vosk.KaldiRecognizer(asr_model, 16000)
         self.output_file = None
         self.user_name = ""
 
     def recv(self, frame: av.AudioFrame):
-        # Resample audio to 16kHz mono to guarantee compatibility with Vosk
         resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
         resampled_frames = resampler.resample(frame)
 
@@ -69,10 +66,8 @@ class SpeechRecognitionProcessor(AudioProcessorBase):
 
                 if text:
                     formatted_line = f"{self.user_name}: {text}"
-                    # Send text to the main UI thread
                     self.text_queue.put(formatted_line)
 
-                    # Save to file directly from background thread
                     if self.output_file:
                         with open(self.output_file, "a", encoding="utf-8") as f:
                             f.write(formatted_line + "\n")
@@ -83,11 +78,9 @@ class SpeechRecognitionProcessor(AudioProcessorBase):
 # ---- START STREAMING & LIVE UI ----
 if user_name:
     os.makedirs(save_folder, exist_ok=True)
-    output_file_path = os.path.join(
-        save_folder, f"{user_name.replace(' ', '_')}_transcription.txt"
-    )
+    file_name = f"{user_name.replace(' ', '_')}_transcription.txt"
+    output_file_path = os.path.join(save_folder, file_name)
 
-    # Start the WebRTC audio stream
     webrtc_ctx = webrtc_streamer(
         key="speech-to-text",
         mode=WebRtcMode.SENDONLY,
@@ -95,37 +88,62 @@ if user_name:
         media_stream_constraints={"video": False, "audio": True},
     )
 
-    # Pass user info safely into the processor once it initializes
     if webrtc_ctx.audio_processor:
         webrtc_ctx.audio_processor.output_file = output_file_path
         webrtc_ctx.audio_processor.user_name = user_name
 
-    # Create an empty container on the webpage for live updates
     st.subheader("Live Transcription")
     transcript_placeholder = st.empty()
 
     if "full_transcript" not in st.session_state:
         st.session_state.full_transcript = []
 
-    # Polling loop: Check the queue while the microphone is active
+    # Render initial text area (keeps previous text visible when stopped)
+    transcript_text = "\n".join(st.session_state.full_transcript)
+    transcript_placeholder.text_area(
+        label="Transcript Output",
+        value=transcript_text,
+        height=300,
+        disabled=True,
+    )
+
+    # Action buttons row (Download & Clear)
+    col1, col2 = st.columns([1, 1])
+    with col1:
+        st.download_button(
+            label="📥 Download Transcript (.txt)",
+            data=transcript_text,
+            file_name=file_name,
+            mime="text/plain",
+            disabled=len(st.session_state.full_transcript) == 0,
+        )
+    with col2:
+        if st.button(
+            "🗑️ Clear Transcript",
+            disabled=len(st.session_state.full_transcript) == 0,
+        ):
+            st.session_state.full_transcript = []
+            st.rerun()
+
+    # Polling loop while recording is active
     while webrtc_ctx.state.playing:
         if webrtc_ctx.audio_processor:
             try:
-                # Grab new text without freezing the app
                 new_line = webrtc_ctx.audio_processor.text_queue.get(
                     timeout=0.5
                 )
                 st.session_state.full_transcript.append(new_line)
+
+                # Update text area only when new text arrives
+                transcript_placeholder.text_area(
+                    label="Transcript Output",
+                    value="\n".join(st.session_state.full_transcript),
+                    height=300,
+                    disabled=True,
+                )
             except queue.Empty:
                 pass
 
-        # Update the webpage with all captured lines
-        transcript_placeholder.text_area(
-            label="Transcript Output",
-            value="\n".join(st.session_state.full_transcript),
-            height=300,
-            disabled=True,
-        )
         time.sleep(0.1)
 else:
     st.warning("⚠️ Please enter your name before starting the recording!")
